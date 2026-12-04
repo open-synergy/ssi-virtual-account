@@ -245,24 +245,60 @@ class NicepayVaTransactionHistory(models.Model):
                 else False
             )
 
+    @api.model
+    def _find_partner_by_va(self, vacct_no):
+        """Find the single active partner holding a Nicepay VA number.
+
+        Looks up ``res.partner.va`` (provider ``nicepay``, status
+        ``active``) and returns the partner only when exactly one distinct
+        active partner holds the number. An unknown number, an inactive
+        or archived partner, or a number held by several partners is
+        ambiguous and yields an empty recordset.
+
+        :param str vacct_no: Virtual account number ('vacctNo').
+        :return: The matching partner, or an empty recordset.
+        :rtype: recordset
+        """
+        Partner = self.env["res.partner"]
+        if not vacct_no:
+            return Partner
+        vas = (
+            self.env["res.partner.va"]
+            .sudo()
+            .search(
+                [
+                    ("provider", "=", "nicepay"),
+                    ("va_number", "=", vacct_no),
+                    ("status", "=", "active"),
+                ]
+            )
+        )
+        partners = vas.mapped("partner_id").filtered("active")
+        return partners if len(partners) == 1 else Partner
+
     @api.depends("payload")
     def _compute_partner_id(self):
-        """Match the payload's billing name against an existing partner.
+        """Match the payload to an existing partner, VA number first.
 
-        The billing name is passed through
+        The VA number ('vacctNo') is tried first through
+        ``_find_partner_by_va()``. When it does not give exactly one
+        partner, fall back to the billing name, which is passed through
         ``_unescape_billing_name()`` before the search so an
         HTML-entity-encoded value (e.g. ``&amp;``) from the payload
         still matches a partner name using the plain character.
         """
         Partner = self.env["res.partner"]
         for record in self:
-            billing_name = record.payload and record._get_payload().get("billingNm")
-            search_name = _unescape_billing_name(billing_name)
-            record.partner_id = (
-                Partner.search([("name", "=", search_name)], limit=1)
-                if search_name
-                else False
-            )
+            payload = record.payload and record._get_payload() or {}
+            partner = record._find_partner_by_va(payload.get("vacctNo"))
+            if not partner:
+                search_name = _unescape_billing_name(payload.get("billingNm"))
+                partner = (
+                    Partner.search([("name", "=", search_name)], limit=1)
+                    if search_name
+                    else Partner
+                )
+            record.partner_id = partner
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -566,6 +602,29 @@ class NicepayVaTransactionHistory(models.Model):
             .search([("ref", "=", payload.get("tXid"))], limit=1)
         )
 
+    def _log_partner_name_mismatch(self, payload):
+        """Post a chatter note when the partner name differs from billing.
+
+        A partner matched through the VA number may carry a different
+        name than the payload's ``billingNm`` (e.g. renamed after the VA
+        was registered). Leave a trace of it; never blocks processing.
+
+        :param dict payload: Notification payload.
+        """
+        self.ensure_one()
+        billing_name = _unescape_billing_name(payload.get("billingNm"))
+        if self.partner_id and self.partner_id.name != billing_name:
+            self.message_post(
+                body=_(
+                    'Nicepay billing name "%(billing)s" differs from '
+                    'partner "%(partner)s", matched by VA number.'
+                )
+                % {
+                    "billing": billing_name or "",
+                    "partner": self.partner_id.name,
+                }
+            )
+
     def _process_notification(self):
         """Create the ``account.payment`` for this notification.
 
@@ -622,6 +681,8 @@ class NicepayVaTransactionHistory(models.Model):
                 }
             )
             return
+
+        self._log_partner_name_mismatch(payload)
 
         AP = self.env["account.payment"].sudo()
         try:
