@@ -448,3 +448,148 @@ class TestNicepayVaTransactionHistoryProcessing(TransactionCase):
             [second.id, first.id],
             "default order must be newest create_date first",
         )
+
+    # ------------------------------------------------------------------
+    # partner_id matching: VA number first, billing name as fallback
+    # ------------------------------------------------------------------
+
+    def _add_va(self, partner, vacct_no="9990001", **vals):
+        """Register a Nicepay VA for ``partner``.
+
+        :param partner: Partner holding the VA.
+        :param str vacct_no: VA number.
+        :return: The new ``res.partner.va`` record.
+        """
+        values = {
+            "partner_id": partner.id,
+            "va_number": vacct_no,
+            "provider": "nicepay",
+            "status": "active",
+        }
+        values.update(vals)
+        return self.env["res.partner.va"].create(values)
+
+    def _notify(self, txid, **overrides):
+        """Create a notification with a unique tXid.
+
+        :param str txid: Transaction id.
+        :return: The new notification.
+        """
+        return self._create_notification(self._make_payload(tXid=txid, **overrides))
+
+    def _note_count(self, notif):
+        """Count mismatch notes on the notification chatter."""
+        return len(
+            notif.message_ids.filtered(lambda m: "matched by VA" in (m.body or ""))
+        )
+
+    def test_renamed_partner_matched_by_va(self):
+        """A renamed partner is matched by VA, not stale name.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        new = self.env["res.partner"].create({"name": "Partner B"})
+        self._add_va(new)
+        notif = self._notify("TXN-VA-1", billingNm="Partner A", vacctNo="9990001")
+        self.assertEqual(notif.partner_id, new)
+
+    def test_duplicate_names_resolved_by_va(self):
+        """With twin names, the VA holder is selected.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        Partner = self.env["res.partner"]
+        Partner.create({"name": "Twin Name"})
+        holder = Partner.create({"name": "Twin Name"})
+        self._add_va(holder)
+        notif = self._notify("TXN-VA-2", billingNm="Twin Name", vacctNo="9990001")
+        self.assertEqual(notif.partner_id, holder)
+
+    def test_unknown_va_falls_back_to_name(self):
+        """An unknown VA number falls back to name matching.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        notif = self._notify("TXN-VA-3", vacctNo="000-unknown")
+        self.assertEqual(notif.partner_id, self.partner)
+        notif = self._notify("TXN-VA-3B", vacctNo="000-x", billingNm="No Such Name")
+        self.assertFalse(notif.partner_id)
+
+    def test_va_on_two_partners_falls_back_to_name(self):
+        """A VA held by two partners falls back to name.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        Partner = self.env["res.partner"]
+        self._add_va(Partner.create({"name": "Holder 1"}))
+        self._add_va(Partner.create({"name": "Holder 2"}))
+        notif = self._notify("TXN-VA-4", vacctNo="9990001")
+        self.assertEqual(notif.partner_id, self.partner)
+
+    def test_inactive_va_falls_back_to_name(self):
+        """An inactive VA falls back to name matching.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        other = self.env["res.partner"].create({"name": "Other"})
+        self._add_va(other, status="inactive")
+        notif = self._notify("TXN-VA-5", vacctNo="9990001")
+        self.assertEqual(notif.partner_id, self.partner)
+
+    def test_archived_partner_falls_back_to_name(self):
+        """An archived VA holder falls back to name matching.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        other = self.env["res.partner"].create({"name": "Archived"})
+        self._add_va(other)
+        other.active = False
+        notif = self._notify("TXN-VA-6", vacctNo="9990001")
+        self.assertEqual(notif.partner_id, self.partner)
+
+    def test_payload_without_va_uses_name(self):
+        """A payload without vacctNo keeps the old behavior.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        payload = self._make_payload(tXid="TXN-VA-7")
+        del payload["vacctNo"]
+        notif = self._create_notification(payload)
+        self.assertEqual(notif.partner_id, self.partner)
+
+    def test_chatter_note_only_when_name_differs(self):
+        """A chatter note is posted only on a name mismatch.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        new = self.env["res.partner"].create({"name": "Partner B"})
+        self._add_va(new)
+        diff = self._notify("TXN-VA-8", billingNm="Partner A", vacctNo="9990001")
+        diff.with_context(mail_notrack=True)._process_notification()
+        self.assertEqual(self._note_count(diff), 1)
+        same = self._notify("TXN-VA-9", billingNm="Partner B", vacctNo="9990001")
+        same._process_notification()
+        self.assertEqual(self._note_count(same), 0)
+
+    def test_billing_name_and_payload_stay_raw(self):
+        """billing_name and payload keep the original values.
+
+        Pure Python -- trigger P10 (L-11: the signed JSON payload
+        needs ``json``/``hashlib``, unreachable from YAML).
+        """
+        new = self.env["res.partner"].create({"name": "Partner B"})
+        self._add_va(new)
+        payload = self._make_payload(
+            tXid="TXN-VA-10", billingNm="Partner A", vacctNo="9990001"
+        )
+        notif = self._create_notification(payload)
+        self.assertEqual(notif.billing_name, "Partner A")
+        self.assertEqual(json.loads(notif.payload), payload)
