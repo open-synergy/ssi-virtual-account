@@ -591,6 +591,14 @@ msgid "Nicepay bank code ('bankCd') of the paying bank."
 msgstr ""
 
 #. module: ssi_nicepay
+#: code:addons/ssi_nicepay/models/nicepay_va_transaction_history.py:0
+#, python-format
+msgid ""
+"Nicepay billing name \"%(billing)s\" differs from partner \"%(partner)s\", "
+"matched by VA number."
+msgstr ""
+
+#. module: ssi_nicepay
 #: model:ir.model.fields,help:ssi_nicepay.field_nicepay_va_transaction_history__merchant_token
 msgid "Nicepay merchant token ('merchantToken') for this notification."
 msgstr ""
